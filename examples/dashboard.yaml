@@ -330,7 +330,7 @@ sections:
               - entity: select.sonoff_irrigazione_manual_irrigation_mode
                 state: duration
             row:
-              entity: number.sonoff_irrigazione_manual_irrigation_total_duration
+              entity: number.sonoff_irrigazione_manual_irrigation_duration
               name: Durata
           - type: button
             entity: button.sonoff_irrigazione_manual_irrigation_start
@@ -404,6 +404,8 @@ sections:
             name: Mancanza d'acqua
           - entity: switch.sonoff_irrigazione_notify_water_leak
             name: Perdita d'acqua
+          - entity: switch.sonoff_irrigazione_notify_fail_safe
+            name: Sicurezza (fail-safe)
           - type: section
             label: Dispositivo
           - entity: switch.sonoff_irrigazione_notify_battery_low
