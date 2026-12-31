@@ -57,6 +57,21 @@ from .texts import normalize_language, translate
 # 2026-11-19.
 PLAN_CONFIRM_TIMEOUT = timedelta(minutes=2)
 
+# Tempo concesso a Zigbee2MQTT per confermare ogni impostazione manuale (secondi).
+# Senza conferma la valvola non viene aperta.
+MANUAL_CONFIRM_TIMEOUT = 15
+
+# Impostazioni manuali in Zigbee2MQTT. Dalla versione 26.111.0 di
+# zigbee-herdsman-converters sono chiavi semplici; prima erano riunite nel
+# gruppo manual_default_settings.
+MANUAL_GROUP = "manual_default_settings"
+MANUAL_KEYS = (
+    "irrigation_duration",
+    "irrigation_mode",
+    "irrigation_amount",
+    "fail_safe",
+)
+
 # Gruppi di impostazioni trattati come bozza: scrivono sul device
 # solo quando un bottone chiama publish_attribute(..., force=True).
 DRAFT_GROUPS = (
@@ -76,6 +91,7 @@ NOTIFY_DEFAULTS = {
     "valve_close": False,
     "water_shortage": False,
     "water_leak": False,
+    "fail_safe": False,
     "battery_low": False,
     "battery_threshold": 20,
     "warning_minutes": 15,
@@ -105,6 +121,7 @@ def _same_moment(first, second) -> bool:
 ALARM_CONDITIONS = {
     "water_shortage": ("water_shortage", "alarm_water_shortage"),
     "water_leakage": ("water_leak", "alarm_water_leak"),
+    "fail_safe": ("fail_safe", "alarm_fail_safe"),
 }
 
 # Tipo di notifica -> piattaforma delle entità notify.
@@ -198,6 +215,12 @@ class SonoffSWVCoordinator(
 
         # Un timer per ogni piano scritto in attesa di conferma dal device.
         self._plan_timers: dict[str, Any] = {}
+
+        # Avvio manuale: ultime impostazioni viste in Zigbee2MQTT, avvio in
+        # corso (None = nessuno, o annullato) e conferma attesa.
+        self._manual_state: dict[str, Any] = {}
+        self._manual_start: object | None = None
+        self._manual_echo: tuple[dict[str, Any], asyncio.Future] | None = None
 
         _LOGGER.info(
             "Coordinator initialized for topic %s (ieee=%s)",
@@ -329,6 +352,8 @@ class SonoffSWVCoordinator(
                 self.data["irrigation_history"] = prune_history(
                     history,
                 )
+
+        self._check_manual_echo(payload)
 
         settings = payload.get("irrigation_plan_settings")
 
@@ -743,19 +768,140 @@ class SonoffSWVCoordinator(
         )
 
     async def async_start_manual_irrigation(self) -> None:
-        """Invia le impostazioni manuali e poi apre la valvola."""
+        """Invia le impostazioni manuali e apre la valvola solo se confermate."""
 
         # Se è già aperta non si tocca niente: non si riavvia un'irrigazione in corso.
         if self.device.state == "ON":
             _LOGGER.warning("Valvola già aperta: avvio manuale ignorato")
             return
 
-        await self.publish_attribute("manual_irrigation_mode", force=True)
-        await asyncio.sleep(2)
-        await self._publish_valve(True)
+        if self._manual_start is not None:
+            _LOGGER.warning("Avvio manuale già in corso: richiesta ignorata")
+            return
+
+        start = self._manual_start = object()
+
+        try:
+            confirmed = await self._async_write_manual_settings()
+
+            # Stop premuto (o integrazione scaricata) durante l'attesa.
+            if self._manual_start is not start:
+                return
+
+            if not confirmed:
+                self._report_manual_failure()
+                return
+
+            persistent_notification.async_dismiss(
+                self.hass, self._manual_notification_id()
+            )
+            await self._publish_valve(True)
+        finally:
+            if self._manual_start is start:
+                self._manual_start = None
+
+    async def _async_write_manual_settings(self) -> bool:
+        """Scrive le impostazioni manuali. True solo se sono tutte confermate.
+
+        Zigbee2MQTT applica una sola di queste chiavi per messaggio e a ogni
+        scrittura invia alla valvola anche le altre, prese dal proprio stato:
+        si scrive una chiave alla volta, aspettando ogni volta lo stato
+        aggiornato, che Zigbee2MQTT pubblica solo se la scrittura è riuscita.
+        """
+        wanted = build_payload_for_group(self.device, MANUAL_GROUP).get(
+            MANUAL_GROUP, {}
+        )
+
+        self.data["device"] = self.device.to_storage_dict()
+        await self.async_save()
+
+        if self.data.get("manual_grouped"):
+            return await self._async_publish_confirmed({MANUAL_GROUP: wanted}, wanted)
+
+        known = self._manual_state
+        changed = [key for key in wanted if known.get(key) != wanted[key]]
+
+        # Sempre almeno una scrittura: porta alla valvola tutte le impostazioni.
+        keys = changed or list(wanted)[:1]
+        expected = {key: wanted[key] for key in wanted if key not in changed}
+
+        for key in keys:
+            expected[key] = wanted[key]
+            if not await self._async_publish_confirmed({key: wanted[key]}, expected):
+                return False
+
+        return True
+
+    async def _async_publish_confirmed(self, payload: dict, expected: dict) -> bool:
+        """Pubblica e aspetta uno stato di Zigbee2MQTT con i valori attesi."""
+        if self._manual_start is None:
+            return False
+
+        future = asyncio.get_running_loop().create_future()
+        self._manual_echo = (dict(expected), future)
+
+        try:
+            await mqtt.async_publish(
+                self.hass,
+                self.topic_set,
+                json.dumps(payload),
+                qos=0,
+                retain=False,
+            )
+            return await asyncio.wait_for(future, MANUAL_CONFIRM_TIMEOUT)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._manual_echo = None
+
+    def _check_manual_echo(self, payload: dict) -> None:
+        """Ricorda le impostazioni manuali pubblicate e chiude l'attesa."""
+        # Dopo un aggiornamento Zigbee2MQTT tiene in cache anche il vecchio
+        # gruppo: se ci sono le chiavi semplici, valgono quelle.
+        if any(key in payload for key in MANUAL_KEYS):
+            self.data["manual_grouped"] = False
+            state = payload
+        elif isinstance(payload.get(MANUAL_GROUP), dict):
+            self.data["manual_grouped"] = True
+            state = payload[MANUAL_GROUP]
+        else:
+            return
+
+        self._manual_state = {key: state[key] for key in MANUAL_KEYS if key in state}
+
+        if self._manual_echo is None:
+            return
+
+        expected, future = self._manual_echo
+        if not future.done() and all(
+            self._manual_state.get(key) == value for key, value in expected.items()
+        ):
+            future.set_result(True)
+
+    def _cancel_manual_start(self) -> None:
+        """Annulla un avvio manuale ancora in attesa di conferma."""
+        self._manual_start = None
+        if self._manual_echo is not None and not self._manual_echo[1].done():
+            self._manual_echo[1].set_result(False)
+
+    def _manual_notification_id(self) -> str:
+        return f"{DOMAIN}_{self.device.ieee or self.device_name}_manual"
+
+    def _report_manual_failure(self) -> None:
+        message = self.text("manual_not_started", device=self.notify_label())
+
+        _LOGGER.warning("%s", message)
+
+        persistent_notification.async_create(
+            self.hass,
+            message,
+            title=self.text("manual_not_started_title"),
+            notification_id=self._manual_notification_id(),
+        )
 
     async def async_stop_irrigation(self) -> None:
-        """Chiude la valvola."""
+        """Chiude la valvola e annulla un avvio non ancora confermato."""
+        self._cancel_manual_start()
         await self._publish_valve(False)
 
     def _reschedule_rain_expiry(self) -> None:
@@ -1215,6 +1361,8 @@ class SonoffSWVCoordinator(
         self,
     ) -> None:
         """Stop MQTT listener."""
+
+        self._cancel_manual_start()
 
         self._cancel_warning()
 

@@ -12,80 +12,25 @@ Two facts of Zigbee2MQTT shape the fix:
 - each write sends all four settings to the valve, taking the missing ones
   from the Zigbee2MQTT state, and the state is only echoed when it worked.
 
-The fake below reproduces both.
+fake_z2m.py reproduces both.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 
 from custom_components.sonoff_swv import coordinator as coordinator_module
 
-KEYS = ("irrigation_duration", "irrigation_mode", "irrigation_amount", "fail_safe")
-STORED = {
-    "irrigation_duration": 10,
-    "irrigation_mode": "capacity",
-    "irrigation_amount": 100,
-    "fail_safe": 120,
-}
+from fake_z2m import KEYS, STORED, FakeZigbee2MQTT
+
 WANTED = {
     "irrigation_duration": 15,
     "irrigation_mode": "duration",
     "irrigation_amount": 20,
     "fail_safe": 30,
 }
-
-
-class FakeZigbee2MQTT:
-    """The part of Zigbee2MQTT that handles manual watering."""
-
-    def __init__(self, hass, coordinator, *, grouped=False, refuse=()):
-        self.coordinator = coordinator
-        self.grouped = grouped
-        self.refuse = set(refuse)
-        self.on_write = None
-        self.valve = dict(STORED)
-        self.opened_with = None
-        self.state = {"state": "OFF"}
-        if grouped:
-            self.state["manual_default_settings"] = dict(STORED)
-        else:
-            self.state.update(STORED)
-        self.messages = []
-        hass.mqtt_published = self
-
-    def append(self, item):
-        message = json.loads(item[1])
-        self.messages.append(message)
-        asyncio.get_running_loop().call_soon(self._handle, message)
-
-    def _handle(self, message):
-        changed = False
-        if self.grouped and "manual_default_settings" in message:
-            self.valve = {k: message["manual_default_settings"][k] for k in KEYS}
-            self.state["manual_default_settings"] = dict(self.valve)
-            changed = True
-        if not self.grouped:
-            # One converter for the four keys: only the first one is used.
-            key = next((k for k in message if k in KEYS), None)
-            if key and key not in self.refuse:
-                self.valve = {k: self.state[k] for k in KEYS} | {key: message[key]}
-                self.state.update(self.valve)
-                changed = True
-        if message.get("state") == "ON":
-            self.opened_with = dict(self.valve)
-            self.state["state"] = "ON"
-            changed = True
-        if self.on_write:
-            self.on_write(message)
-        if changed:
-            self.publish()
-
-    def publish(self):
-        self.coordinator.update_from_device(json.loads(json.dumps(self.state)))
 
 
 def fill_form(coordinator):
@@ -99,17 +44,14 @@ def fill_form(coordinator):
 @pytest.fixture(autouse=True)
 def _short_timeout(monkeypatch):
     monkeypatch.setattr(coordinator_module, "MANUAL_CONFIRM_TIMEOUT", 0.05, raising=False)
-    real_sleep = asyncio.sleep
-    monkeypatch.setattr(
-        coordinator_module.asyncio, "sleep", lambda _seconds: real_sleep(0.01)
-    )
 
 
-@pytest.mark.parametrize("grouped", [False, True], ids=["26.111+", "before 26.111"])
-@pytest.mark.parametrize("state_known", [True, False])
+@pytest.mark.parametrize(
+    ("grouped", "state_known"),
+    [(False, True), (False, False), (True, True)],
+    ids=["26.111+", "26.111+, no message yet", "before 26.111"],
+)
 async def test_valve_opens_with_the_settings_shown(make_coordinator, hass, grouped, state_known):
-    if grouped and not state_known:
-        pytest.skip("covered by test_old_format_unknown_does_not_open")
     coordinator = await make_coordinator()
     z2m = FakeZigbee2MQTT(hass, coordinator, grouped=grouped)
     if state_known:

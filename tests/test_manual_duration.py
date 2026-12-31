@@ -11,7 +11,7 @@ first one as the duration of manual watering.
 
 from __future__ import annotations
 
-import json
+import asyncio
 import re
 from pathlib import Path
 
@@ -19,11 +19,11 @@ import pytest
 
 import ha_stubs
 
-from custom_components.sonoff_swv import coordinator as coordinator_module
 from custom_components.sonoff_swv import number as number_platform
 from custom_components.sonoff_swv.number import NUMBERS, SonoffSWVNumber
 
 from conftest import IEEE
+from fake_z2m import FakeZigbee2MQTT
 
 # Fields read by the manual_default_settings converter of Zigbee2MQTT.
 READ_BY_ZIGBEE2MQTT = {
@@ -37,25 +37,28 @@ READ_BY_ZIGBEE2MQTT = {
 EXAMPLE_DASHBOARD = Path(__file__).parents[1] / "examples" / "dashboard.yaml"
 
 
-@pytest.fixture(autouse=True)
-def _no_wait(monkeypatch):
-    async def _sleep(_seconds):
-        return None
+def manual_payloads(z2m) -> list[dict]:
+    return [
+        m["manual_default_settings"]
+        for m in z2m.messages
+        if "manual_default_settings" in m
+    ]
 
-    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _sleep)
 
-
-def manual_payloads(hass) -> list[dict]:
-    payloads = [json.loads(payload) for _topic, payload in hass.mqtt_published]
-    return [p["manual_default_settings"] for p in payloads if "manual_default_settings" in p]
+async def valve(make_coordinator, hass):
+    """A valve behind a Zigbee2MQTT that still uses manual_default_settings."""
+    coordinator = await make_coordinator()
+    z2m = FakeZigbee2MQTT(hass, coordinator, grouped=True)
+    z2m.publish()
+    return coordinator, z2m
 
 
 async def test_manual_settings_sent_are_all_read_by_zigbee2mqtt(make_coordinator, hass):
-    coordinator = await make_coordinator()
+    coordinator, z2m = await valve(make_coordinator, hass)
 
     await coordinator.async_start_manual_irrigation()
 
-    sent = manual_payloads(hass)[-1]
+    sent = manual_payloads(z2m)[-1]
     ignored = set(sent) - READ_BY_ZIGBEE2MQTT
     assert not ignored, f"published but ignored by Zigbee2MQTT: {sorted(ignored)}"
 
@@ -73,30 +76,34 @@ async def test_every_manual_setting_changes_what_the_valve_gets(
     make_coordinator, hass, description
 ):
     """A manual setting the valve never receives must not be offered."""
-    coordinator = await make_coordinator()
+    coordinator, z2m = await valve(make_coordinator, hass)
     coordinator.device.manual_irrigation_mode = (
         "capacity" if "amount" in description.key else "duration"
     )
 
     await coordinator.async_start_manual_irrigation()
-    before = read_fields(manual_payloads(hass)[-1])
+    await asyncio.sleep(0.01)
+    before = read_fields(manual_payloads(z2m)[-1])
+
+    await coordinator.async_stop_irrigation()
+    await asyncio.sleep(0.01)
 
     await SonoffSWVNumber(coordinator, description).async_set_native_value(15)
     await coordinator.async_start_manual_irrigation()
-    after = read_fields(manual_payloads(hass)[-1])
+    after = read_fields(manual_payloads(z2m)[-1])
 
     assert after != before, f"{description.name} has no effect on the valve"
 
 
 async def test_manual_duration_is_the_one_sent(make_coordinator, hass):
-    coordinator = await make_coordinator()
+    coordinator, z2m = await valve(make_coordinator, hass)
     coordinator.device.manual_irrigation_mode = "duration"
     duration = next(d for d in NUMBERS if d.key == "manual_irrigation_duration")
 
     await SonoffSWVNumber(coordinator, duration).async_set_native_value(15)
     await coordinator.async_start_manual_irrigation()
 
-    assert manual_payloads(hass)[-1]["irrigation_duration"] == 15
+    assert manual_payloads(z2m)[-1]["irrigation_duration"] == 15
 
 
 async def test_entities_without_effect_are_removed_from_the_registry(make_coordinator, hass):

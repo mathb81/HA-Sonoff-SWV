@@ -16,7 +16,7 @@ It does not replace the entities that Zigbee2MQTT already creates. It adds a log
 - **Next irrigation** sensor with the planned start, end and quantity, plus a warning when the device announces something different from what the archive expects.
 - **Manual irrigation** start and stop, in duration or quantity mode.
 - **Irrigation history** per session (planned and manual), stored locally for 90 days, with last event, 30-day volume and chart data.
-- **Notifications** to Telegram or to the Home Assistant companion app: advance warning, plan start and end, valve open and closed, water shortage and water leak alarms, low battery with an adjustable threshold.
+- **Notifications** to Telegram or to the Home Assistant companion app: advance warning, plan start and end, valve open and closed, water shortage, water leak and fail-safe alarms, low battery with an adjustable threshold.
 - **Alarm settings**: water leak and water shortage alarms, their durations, automatic closing, child lock.
 - **Seasonal watering adjustment**: twelve monthly multipliers (0.1-2.0), edited as a draft and written with one button, plus a reset to 1.0.
 - **Rain delay**: pause the schedules for a number of hours, with a status indicator.
@@ -94,6 +94,12 @@ Defaults for a new plan: disabled, every 1 day, start at 06:00, quantity mode, 1
 
 The fail-safe only matters in `capacity` mode: in the duration modes the device ignores it, so the card hides it there. Quantities are whole litres (resolution 1 L). The history records the **measured** quantity, not the planned one.
 
+### Manual irrigation
+
+**Start manual irrigation** first writes the mode, duration, quantity and fail-safe, and opens the valve only once Zigbee2MQTT has confirmed all of them. Without a confirmation (15 seconds per setting) the valve stays closed and a Home Assistant notification says so. Pressing **Stop** during the wait cancels the start.
+
+Both formats of these settings are supported: the plain keys of zigbee-herdsman-converters 26.111.0 or newer (Zigbee2MQTT 2.14.2) and the `manual_default_settings` group of the older versions. Opening the valve with its Zigbee2MQTT switch does not go through these steps: it uses the settings already stored in the valve.
+
 ### Important limits of the device
 
 - **The device cannot be queried for its plans.** The integration knows only what it wrote itself (and the report that the device publishes now and then). A plan changed from Zigbee2MQTT or from the SONOFF app is **not seen**: for the full management, plans must be set from this integration.
@@ -110,6 +116,7 @@ Set the **notification type** (Telegram or companion app), then the **recipient*
 - **Valve open / closed** always follows the state of the valve, unless the plan notifications are on: in that case a scheduled irrigation is announced by the plan messages only, and the valve messages are not repeated.
 - The **advance warning** is a single timer set at the start of the next irrigation minus the chosen minutes; it is recalculated when plans or settings change. A plan changed outside the integration is not seen.
 - **Water shortage**: with *automatic closing on shortage* enabled the device closes the valve without reporting the alarm, so no notification is possible. The alarm message is sent when the automatic closing is off.
+- **Fail-safe**: sent when the valve reports the `fail_safe` alarm. Off by default, like the other notifications.
 - **Low battery**: one message when the battery level drops to the chosen threshold (5-50%, default 20%). The warning is armed again when the level rises more than 5 points above the threshold. Zigbee2MQTT reports the battery only now and then, so the message can arrive some hours after the real event.
 
 ### Water shortage and low flow
